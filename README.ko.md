@@ -55,6 +55,26 @@ sdk.showBanner({
 });
 ```
 
+### 값이 붙은 링크
+
+링크 뒤에 값을 한 칸 더 붙이거나(`https://vialink.app/{slug}/{code}/USER_001`) 쿼리스트링(`?ref=email`)을
+붙인 URL 을 `resolveLink()` 에 그대로 넘기면, 값과 쿼리가 `params` 의 `_dynamic` / `_query` 로 함께 옵니다.
+디퍼드 매칭 결과와 같은 키입니다.
+
+```typescript
+const link = await sdk.resolveLink('https://vialink.app/your-slug/aB3xK/USER_001?ref=email');
+if (link) {
+  const value = link.params['_dynamic']; // 'USER_001' (값이 없으면 undefined)
+  // _query 는 객체입니다. params 타입이 Record<string, string> 이라 캐스팅해서 읽습니다.
+  const query = link.params['_query'] as unknown as Record<string, string> | undefined; // { ref: 'email' }
+}
+```
+
+- 값은 한 구간만, 최대 200자까지 전달됩니다. 시스템 키 `fp` · `chooser` · `vl_ct` 는 `_query` 에서 빠집니다.
+- 인앱 브라우저용 커스텀 스킴 URL(`myapp://{slug}/{code}/USER_001?…&fp=…`)도 같은 방식으로 조회됩니다.
+- `parseDeepLinkFromURL()` / `getDeepLinkData()` 는 ViaLink 호스트(`vialink.app`)의 URL 일 때 같은 키를 채웁니다.
+  그 밖의 호스트에서는 이전과 같이 경로의 마지막 구간을 `shortCode` 로 돌려줍니다.
+
 ## 문서
 
 - [SDK 가이드](https://docs.vialink.app/#sdk-web-install)

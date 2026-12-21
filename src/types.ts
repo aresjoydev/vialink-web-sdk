@@ -8,6 +8,11 @@ export interface ViaLinkConfig {
 /// 딥링크 데이터
 export interface DeepLinkData {
   path: string;
+  /**
+   * 링크 데이터. 링크 뒤에 값이 붙어 있으면 `_dynamic`(문자열), 쿼리스트링이 있으면 `_query` 가 함께 들어온다.
+   * `_query` 는 실제로는 객체(`{ ref: 'email' }`)다. 타입은 기존 코드와의 호환성 때문에 넓히지 않았으므로
+   * `params['_query'] as unknown as Record<string, string>` 처럼 캐스팅해서 읽는다.
+   */
   params: Record<string, string>;
   shortCode?: string;
   /// 어트리뷰션용 numeric link id (서버 /v1/deferred-match, /v1/resolve 응답의 link_id)

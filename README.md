@@ -57,6 +57,28 @@ sdk.showBanner({
 });
 ```
 
+### Links with an appended value
+
+Pass a URL that carries an extra path value (`https://vialink.app/{slug}/{code}/USER_001`) or a query
+string (`?ref=email`) straight to `resolveLink()`. The value and the query come back in `params` as
+`_dynamic` and `_query` — the same keys a deferred match returns.
+
+```typescript
+const link = await sdk.resolveLink('https://vialink.app/your-slug/aB3xK/USER_001?ref=email');
+if (link) {
+  const value = link.params['_dynamic']; // 'USER_001' (undefined when the link has no value)
+  // _query is an object. params is typed Record<string, string>, so cast to read it.
+  const query = link.params['_query'] as unknown as Record<string, string> | undefined; // { ref: 'email' }
+}
+```
+
+- The value is a single path segment, up to 200 characters. The system keys `fp`, `chooser`, and `vl_ct`
+  are left out of `_query`.
+- Custom-scheme URLs generated for in-app browsers (`myapp://{slug}/{code}/USER_001?…&fp=…`) resolve the
+  same way.
+- `parseDeepLinkFromURL()` / `getDeepLinkData()` fill the same keys for URLs on a ViaLink host
+  (`vialink.app`). On any other host they keep returning the last path segment as `shortCode`.
+
 ## Documentation
 
 - [SDK Guide](https://docs.vialink.app/#sdk-web-install)

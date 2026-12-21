@@ -3,6 +3,11 @@ interface ViaLinkConfig {
 }
 interface DeepLinkData {
     path: string;
+    /**
+     * 링크 데이터. 링크 뒤에 값이 붙어 있으면 `_dynamic`(문자열), 쿼리스트링이 있으면 `_query` 가 함께 들어온다.
+     * `_query` 는 실제로는 객체(`{ ref: 'email' }`)다. 타입은 기존 코드와의 호환성 때문에 넓히지 않았으므로
+     * `params['_query'] as unknown as Record<string, string>` 처럼 캐스팅해서 읽는다.
+     */
     params: Record<string, string>;
     shortCode?: string;
     linkId?: number;
@@ -106,6 +111,7 @@ interface CreateLinkExtraOptions {
  */
 declare class ViaLinkWebSDK {
     private static readonly API_BASE_URL;
+    private static readonly LINK_BASE_HOSTS;
     private static instance;
     private client;
     private tracker;
@@ -119,6 +125,7 @@ declare class ViaLinkWebSDK {
     track(eventName: string, data?: Record<string, unknown>): void;
     flush(): Promise<void>;
     resolveLink(urlOrCode: string): Promise<DeepLinkData | null>;
+    private requestLinkData;
     /**
      * 딥링크 생성
      *

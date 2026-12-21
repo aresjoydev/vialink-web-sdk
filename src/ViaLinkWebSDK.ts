@@ -16,7 +16,7 @@ import { BannerManager } from './BannerManager';
 const ORDER_ID_REGEX = /^[A-Za-z0-9_\-]{1,100}$/;
 
 /// SDK 버전 (package.json과 동기화)
-const SDK_VERSION = '3.1.6';
+const SDK_VERSION = '3.1.7';
 
 /// 디퍼드 딥링크 콜백 데드라인 (5초)
 /// 데드라인 안에 매칭 결과가 결정되지 않으면 콜백/Promise는 `error.code === 'timeout'`으로 1회 호출되고,
@@ -31,6 +31,167 @@ const DEVICE_ID_KEY = 'vialink_device_id';
 
 /// 어트리뷰션 link_id localStorage 키 — 결제 시도 시 자동 첨부용 fallback
 const ATTRIBUTED_LINK_ID_KEY = 'vialink_attributed_link_id';
+
+/// ViaLink 가 링크를 `/{slug}/{code}` 형태로 내주는 호스트.
+/// `edge.vialink.app` 은 커스텀 도메인의 CNAME 대상이며 서버에서 기본 호스트로 취급된다.
+const DEFAULT_BASE_HOSTS: ReadonlySet<string> = new Set([
+  'vialink.app',
+  'www.vialink.app',
+  'edge.vialink.app',
+]);
+
+/// 리다이렉트 처리용 시스템 쿼리 키 — 앱에 전달하는 쿼리에서 뺀다 (server `dynamic-param.ts` 와 동일).
+/// `vl_ct` 는 Play 설치 리퍼러용 클릭 토큰으로, 서버가 앱에 넘기는 URL 에도 실린다.
+const SYSTEM_QUERY_KEYS: ReadonlySet<string> = new Set(['fp', 'chooser', 'vl_ct']);
+
+/// 값의 최대 길이 — 서버가 클릭 기록·디퍼드 데이터에 남기는 길이와 같다 (server `link-redirect.ts` pathParam)
+const MAX_DYNAMIC_LENGTH = 200;
+
+/// 조회 후보 — short code 와 링크 뒤에 붙은 값(없으면 생략)
+export interface LinkCandidate {
+  shortCode: string;
+  dynamicValue?: string;
+}
+
+/// 수신 URL 해석 결과
+export interface ParsedLink {
+  /// 조회할 후보(우선순위 순). 보통 1개이고, 호스트만으로 형태를 확정할 수 없을 때만 2개다.
+  candidates: LinkCandidate[];
+  /// 시스템 키(`fp`, `chooser`, `vl_ct`)를 뺀 쿼리. 등장 순서를 유지한다.
+  query: Record<string, string>;
+  /// 기본 호스트가 아닌 http/https 호스트인가 — 커스텀 도메인일 수도, 고객 자체 사이트일 수도 있다.
+  unknownHost: boolean;
+}
+
+/// SDK 가 쓰는 API 주소의 호스트를 기본 호스트에 더한다 (개발·별도 배포 서버용 빌드 대응)
+export function baseHostsFor(apiBaseUrl: string): Set<string> {
+  const hosts = new Set(DEFAULT_BASE_HOSTS);
+  try {
+    const apiHost = new URL(apiBaseUrl).hostname.toLowerCase();
+    if (apiHost) hosts.add(apiHost);
+  } catch {
+    // 주소를 읽을 수 없으면 기본 호스트만 쓴다
+  }
+  return hosts;
+}
+
+/**
+ * 수신 URL 을 ViaLink 링크로 해석한다. ViaLink 링크 형태가 아니면 null (예외를 던지지 않는다).
+ * 패키지 밖으로는 내보내지 않는다(index.ts 에 없음) — 테스트에서 쓰려고 export 한다.
+ *
+ * 서버가 만드는 세 가지 형태를 다룬다 (server `link-redirect.ts`, `middleware.ts`):
+ * - 기본 호스트: `https://vialink.app/{slug}/{code}[/{값}]`
+ * - 커스텀 도메인: `https://{도메인}/{code}[/{값}]` — slug 구간이 없다
+ * - 커스텀 스킴: `{scheme}://{slug}/{code}[/{값}]?…&fp=…` — slug 가 host 자리에 온다
+ *
+ * 마지막 구간을 code 로 쓰면 값이 붙은 링크(`/{slug}/{code}/{값}`)에서 값을 code 로 조회하게 된다.
+ */
+export function parseLink(
+  url: string,
+  baseHosts: ReadonlySet<string> = DEFAULT_BASE_HOSTS,
+): ParsedLink | null {
+  let href: string;
+  try {
+    // 표준 파서는 정규화(scheme 소문자, 앞뒤 공백, `..` 정리)에만 쓴다.
+    href = new URL(url).href;
+  } catch {
+    return null;
+  }
+  // 커스텀 스킴은 브라우저마다 URL.host / pathname 이 다르게 나와서 구성 요소를 직접 나눈다.
+  // `//` 가 없는 URI(mailto:, tel: 등)는 계층 구조가 아니므로 여기서 걸러진다.
+  const parts = /^([^:]+):\/\/([^/?#]*)([^?#]*)(\?[^#]*)?/.exec(href);
+  if (!parts) return null;
+
+  const scheme = parts[1]!;
+  // authority 에서 사용자 정보와 포트를 뗀다
+  const host = parts[2]!.replace(/^.*@/, '').replace(/:\d*$/, '').toLowerCase();
+  // 인코딩된 경로를 먼저 나누고 구간별로 해제한다 — `a%2Fb` 는 한 구간 `a/b` 로 남는다
+  const segments = parts[3]!.split('/').filter(Boolean).map(decodeSegment);
+  const allQuery = parseQuery(parts[4] ?? '');
+
+  const isHttp = scheme === 'http' || scheme === 'https';
+  const unknownHost = isHttp && !baseHosts.has(host);
+  const count = segments.length;
+  let candidates: LinkCandidate[] = [];
+
+  if (isHttp) {
+    if (count === 3) {
+      candidates = [candidate(segments[1]!, segments[2])];
+    } else if (count === 2 && !unknownHost) {
+      candidates = [candidate(segments[1]!)];
+    } else if (count === 2) {
+      // 커스텀 도메인(`/{code}/{값}`)인지, 목록에 없는 ViaLink 호스트(`/{slug}/{code}`)인지
+      // 호스트만으로는 알 수 없다. 커스텀 도메인 형태를 먼저, 기존 방식(마지막 구간)을 다음으로 시도한다.
+      // 값은 사용자가 정하는 문자열이라 다른 code 와 겹칠 수 있으므로 값을 code 로 먼저 조회하지 않는다.
+      candidates = [candidate(segments[0]!, segments[1])];
+      if (segments[1] !== segments[0]) candidates.push(candidate(segments[1]!));
+    }
+    // 커스텀 도메인의 구간 1개(`/{code}`)는 다른 https 링크와 구분할 수 없어 다루지 않는다.
+  } else if (host && allQuery.get('fp')) {
+    // 서버가 만든 커스텀 스킴 URL 에는 항상 fp 가 붙는다. fp 가 없으면 앱 자체 딥링크
+    // (예: myapp://profile/123)로 보고 가로채지 않는다.
+    if (count === 1) candidates = [candidate(segments[0]!)];
+    else if (count === 2) candidates = [candidate(segments[0]!, segments[1])];
+  }
+  if (candidates.length === 0) return null;
+
+  const query: Record<string, string> = {};
+  allQuery.forEach((value, name) => {
+    if (!SYSTEM_QUERY_KEYS.has(name)) query[name] = value;
+  });
+  return { candidates, query, unknownHost };
+}
+
+/// 값은 UTF-16 기준 200자로 자른다 (서버 `dynamicValue.slice(0, 200)` 과 동일). 비면 없는 것으로 본다.
+function candidate(shortCode: string, dynamicValue?: string): LinkCandidate {
+  const value = dynamicValue?.slice(0, MAX_DYNAMIC_LENGTH);
+  return value ? { shortCode, dynamicValue: value } : { shortCode };
+}
+
+/// 경로 구간의 퍼센트 인코딩을 한 번 해제한다. 해제할 수 없으면 원문 그대로 쓴다.
+function decodeSegment(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/// 쿼리 전체를 이름→값으로 읽는다. 서버와 같은 URLSearchParams 로 해석해 같은 결과를 낸다
+/// (`+` 는 공백, 퍼센트 인코딩 해제, `=` 없는 항목은 빈 값). 같은 이름은 마지막 값을 쓰되 자리는 첫 등장이다.
+function parseQuery(search: string): Map<string, string> {
+  const out = new Map<string, string>();
+  new URLSearchParams(search).forEach((value, name) => {
+    // 이름이 빈 항목(`?=x`)은 버린다
+    if (name) out.set(name, value);
+  });
+  return out;
+}
+
+/**
+ * 링크 데이터에 URL 의 값·쿼리를 더한다. 시스템 값이 같은 이름의 링크 데이터를 덮어쓰고,
+ * 값/쿼리가 없으면 그 키는 건드리지 않는다 (server `mergeSystemDynamicData` 와 동일).
+ *
+ * `_query` 는 디퍼드 응답과 같이 객체다. `params` 의 타입(Record<string, string>)은 호환성 때문에
+ * 넓히지 않았으므로 읽는 쪽에서 캐스팅해야 한다.
+ *
+ * 빌드가 `_` 로 시작하는 속성 이름을 바꾸므로 두 키는 따옴표로 쓰고 tsup.config.ts 의 reserved 에도 올려 둔다.
+ */
+function mergeSystemDynamicData(
+  base: Record<string, string>,
+  dynamicValue: string | undefined,
+  query: Record<string, string>,
+): Record<string, string> {
+  const hasQuery = Object.keys(query).length > 0;
+  if (dynamicValue === undefined && !hasQuery) return base;
+
+  // 서버 응답의 링크 데이터가 객체가 아닐 수도 있다 — 그때는 서버처럼 빈 객체에서 시작한다
+  const isPlainObject = base !== null && typeof base === 'object' && !Array.isArray(base);
+  const merged: Record<string, unknown> = isPlainObject ? { ...base } : {};
+  if (dynamicValue !== undefined) merged['_dynamic'] = dynamicValue;
+  if (hasQuery) merged['_query'] = query;
+  return merged as Record<string, string>;
+}
 
 /**
  * ViaLink Web SDK
@@ -54,6 +215,9 @@ const ATTRIBUTED_LINK_ID_KEY = 'vialink_attributed_link_id';
 export class ViaLinkWebSDK {
   /// ViaLink API 서버 주소 (빌드 시 고정, 외부 변경 불가)
   private static readonly API_BASE_URL = 'https://vialink.app';
+
+  /// 링크를 `/{slug}/{code}` 형태로 내주는 호스트 — 수신 URL 해석에 쓴다.
+  private static readonly LINK_BASE_HOSTS = baseHostsFor(ViaLinkWebSDK.API_BASE_URL);
 
   private static instance: ViaLinkWebSDK | null = null;
 
@@ -128,6 +292,23 @@ export class ViaLinkWebSDK {
       const parsed = new URL(url);
       const params = parsed.searchParams;
 
+      // ViaLink 기본 호스트와 서버가 만든 커스텀 스킴은 slug 다음 구간이 code 이고 그 뒤 구간은 값이다.
+      // 그 밖의 호스트는 고객 자체 사이트일 수 있고 경로의 의미가 고객 것이라 아래 기존 판정을 그대로 둔다.
+      const link = parseLink(url, ViaLinkWebSDK.LINK_BASE_HOSTS);
+      if (link && !link.unknownHost) {
+        const first = link.candidates[0]!;
+        return {
+          path: '/',
+          // 평평한 쿼리 키(fp 등 포함)는 기존 사용처 때문에 지우지 않고 _dynamic / _query 만 더한다
+          params: mergeSystemDynamicData(
+            Object.fromEntries(params.entries()),
+            first.dynamicValue,
+            link.query,
+          ),
+          shortCode: first.shortCode,
+        };
+      }
+
       // /{slug}/{shortCode} 경로 패턴
       const segments = parsed.pathname.split('/').filter(Boolean);
       if (segments.length >= 2) {
@@ -175,35 +356,58 @@ export class ViaLinkWebSDK {
   /// POST /v1/resolve — URL 또는 short code를 전달하면 딥링크 데이터 반환
   async resolveLink(urlOrCode: string): Promise<DeepLinkData | null> {
     try {
+      // 링크 URL 은 SDK 가 해석해서 short code 로 조회한다. url 로 보내면 서버가 마지막 구간을 code 로 써서
+      // 값이 붙은 링크를 찾지 못하고, 커스텀 스킴 URL 은 아예 읽지 못한다.
+      const link = parseLink(urlOrCode, ViaLinkWebSDK.LINK_BASE_HOSTS);
+      if (link) {
+        // 서버가 "없음"으로 답한 후보만 다음으로 넘어간다. 요청이 실패하면 거기서 멈춘다(아래 catch).
+        for (const candidate of link.candidates) {
+          const data = await this.requestLinkData({ short_code: candidate.shortCode });
+          if (!data) continue;
+          return {
+            ...data,
+            shortCode: data.shortCode ?? candidate.shortCode,
+            // /v1/resolve 응답에는 값·쿼리가 없어서 URL 에서 읽은 것을 디퍼드 응답과 같은 키로 넣는다
+            params: mergeSystemDynamicData(data.params, candidate.dynamicValue, link.query),
+          };
+        }
+        return null;
+      }
+
       const isUrl = urlOrCode.startsWith('http');
       const body = isUrl
         ? { url: urlOrCode }
         : { short_code: urlOrCode };
 
-      const response = await this.client.post('/v1/resolve', body);
-      const json = JSON.parse(response) as {
-        matched?: boolean;
-        deeplink_path?: string;
-        deeplink_data?: Record<string, string>;
-        short_code?: string;
-        link_id?: number | null;
-      };
-
-      if (!json.matched) return null;
-
-      const linkId = typeof json.link_id === 'number' && json.link_id > 0 ? json.link_id : undefined;
-      // 어트리뷰션용 link_id 저장 (다음 결제 시도에서 자동 첨부)
-      if (linkId != null) this.saveAttributedLinkId(linkId);
-
-      return {
-        path: json.deeplink_path ?? '/',
-        params: json.deeplink_data ?? {},
-        shortCode: json.short_code,
-        linkId,
-      };
+      return await this.requestLinkData(body);
     } catch {
       return null;
     }
+  }
+
+  /// 조회 1회. 서버가 "없음"(matched=false)으로 답하면 null, 요청이 실패하면 예외를 던진다.
+  private async requestLinkData(body: Record<string, unknown>): Promise<DeepLinkData | null> {
+    const response = await this.client.post('/v1/resolve', body);
+    const json = JSON.parse(response) as {
+      matched?: boolean;
+      deeplink_path?: string;
+      deeplink_data?: Record<string, string>;
+      short_code?: string;
+      link_id?: number | null;
+    };
+
+    if (!json.matched) return null;
+
+    const linkId = typeof json.link_id === 'number' && json.link_id > 0 ? json.link_id : undefined;
+    // 어트리뷰션용 link_id 저장 (다음 결제 시도에서 자동 첨부)
+    if (linkId != null) this.saveAttributedLinkId(linkId);
+
+    return {
+      path: json.deeplink_path ?? '/',
+      params: json.deeplink_data ?? {},
+      shortCode: json.short_code,
+      linkId,
+    };
   }
 
   /**
