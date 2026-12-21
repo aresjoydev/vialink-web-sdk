@@ -18,6 +18,9 @@ export interface DeepLinkData {
   /// 어트리뷰션용 numeric link id (서버 /v1/deferred-match, /v1/resolve 응답의 link_id)
   /// SDK가 보관해 후속 결제 시도 등에 자동 첨부한다.
   linkId?: number;
+  /// short code 뒤에 붙은 경로 값(최대 2칸). `/{slug}/{code}/A/B` 이면 `['A', 'B']`, 없으면 undefined.
+  /// `params['_dynamic']` 에는 같은 값이 `'A/B'` 로 들어 있다.
+  dynamicValues?: string[];
 }
 
 /// 이벤트 페이로드
@@ -49,6 +52,8 @@ export interface DeferredMatchResult {
   link_click_id?: string;
   /// 서버가 내려주는 numeric link_id — 어트리뷰션 fallback용
   link_id?: number | null;
+  /// 링크 뒤 경로 값을 칸별로 나눈 배열 (없으면 null)
+  dynamic_values?: string[] | null;
   short_code?: string;
 }
 

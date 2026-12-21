@@ -11,6 +11,7 @@ interface DeepLinkData {
     params: Record<string, string>;
     shortCode?: string;
     linkId?: number;
+    dynamicValues?: string[];
 }
 interface EventPayload {
     linkId?: number;
@@ -35,6 +36,7 @@ interface DeferredMatchResult {
     deeplink_data?: Record<string, string>;
     link_click_id?: string;
     link_id?: number | null;
+    dynamic_values?: string[] | null;
     short_code?: string;
 }
 /**

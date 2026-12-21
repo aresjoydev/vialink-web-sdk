@@ -16,7 +16,7 @@ import { BannerManager } from './BannerManager';
 const ORDER_ID_REGEX = /^[A-Za-z0-9_\-]{1,100}$/;
 
 /// SDK 버전 (package.json과 동기화)
-const SDK_VERSION = '3.1.7';
+const SDK_VERSION = '3.1.8';
 
 /// 디퍼드 딥링크 콜백 데드라인 (5초)
 /// 데드라인 안에 매칭 결과가 결정되지 않으면 콜백/Promise는 `error.code === 'timeout'`으로 1회 호출되고,
@@ -47,16 +47,14 @@ const SYSTEM_QUERY_KEYS: ReadonlySet<string> = new Set(['fp', 'chooser', 'vl_ct'
 /// 값의 최대 길이 — 서버가 클릭 기록·디퍼드 데이터에 남기는 길이와 같다 (server `link-redirect.ts` pathParam)
 const MAX_DYNAMIC_LENGTH = 200;
 
-/// 조회 후보 — short code 와 링크 뒤에 붙은 값(없으면 생략)
-export interface LinkCandidate {
-  shortCode: string;
-  dynamicValue?: string;
-}
+/// short code 뒤에 붙일 수 있는 경로 값의 칸 수 (server `MAX_DYNAMIC_SEGMENTS`)
+const MAX_DYNAMIC_SEGMENTS = 2;
 
-/// 수신 URL 해석 결과
+/// 수신 URL 해석 결과. 링크인지 가려내고 쿼리를 읽는 데 쓴다 — 서버 조회는 URL 전체를 보낸다.
 export interface ParsedLink {
-  /// 조회할 후보(우선순위 순). 보통 1개이고, 호스트만으로 형태를 확정할 수 없을 때만 2개다.
-  candidates: LinkCandidate[];
+  shortCode: string;
+  /// short code 뒤에 붙은 경로 값(칸별). 없으면 빈 배열
+  dynamicValues: string[];
   /// 시스템 키(`fp`, `chooser`, `vl_ct`)를 뺀 쿼리. 등장 순서를 유지한다.
   query: Record<string, string>;
   /// 기본 호스트가 아닌 http/https 호스트인가 — 커스텀 도메인일 수도, 고객 자체 사이트일 수도 있다.
@@ -80,9 +78,9 @@ export function baseHostsFor(apiBaseUrl: string): Set<string> {
  * 패키지 밖으로는 내보내지 않는다(index.ts 에 없음) — 테스트에서 쓰려고 export 한다.
  *
  * 서버가 만드는 세 가지 형태를 다룬다 (server `link-redirect.ts`, `middleware.ts`):
- * - 기본 호스트: `https://vialink.app/{slug}/{code}[/{값}]`
- * - 커스텀 도메인: `https://{도메인}/{code}[/{값}]` — slug 구간이 없다
- * - 커스텀 스킴: `{scheme}://{slug}/{code}[/{값}]?…&fp=…` — slug 가 host 자리에 온다
+ * - 기본 호스트: `https://vialink.app/{slug}/{code}[/{값}[/{값}]]`
+ * - 커스텀 도메인: `https://{도메인}/{code}[/{값}[/{값}]]` — slug 구간이 없다
+ * - 커스텀 스킴: `{scheme}://{slug}/{code}[/{값}[/{값}]]?…&fp=…` — slug 가 host 자리에 온다
  *
  * 마지막 구간을 code 로 쓰면 값이 붙은 링크(`/{slug}/{code}/{값}`)에서 값을 code 로 조회하게 된다.
  */
@@ -111,41 +109,46 @@ export function parseLink(
 
   const isHttp = scheme === 'http' || scheme === 'https';
   const unknownHost = isHttp && !baseHosts.has(host);
-  const count = segments.length;
-  let candidates: LinkCandidate[] = [];
 
+  // short code 부터 시작하는 구간들 — 기본 호스트만 앞에 slug 가 있다.
+  let fromCode: string[];
   if (isHttp) {
-    if (count === 3) {
-      candidates = [candidate(segments[1]!, segments[2])];
-    } else if (count === 2 && !unknownHost) {
-      candidates = [candidate(segments[1]!)];
-    } else if (count === 2) {
-      // 커스텀 도메인(`/{code}/{값}`)인지, 목록에 없는 ViaLink 호스트(`/{slug}/{code}`)인지
-      // 호스트만으로는 알 수 없다. 커스텀 도메인 형태를 먼저, 기존 방식(마지막 구간)을 다음으로 시도한다.
-      // 값은 사용자가 정하는 문자열이라 다른 code 와 겹칠 수 있으므로 값을 code 로 먼저 조회하지 않는다.
-      candidates = [candidate(segments[0]!, segments[1])];
-      if (segments[1] !== segments[0]) candidates.push(candidate(segments[1]!));
-    }
     // 커스텀 도메인의 구간 1개(`/{code}`)는 다른 https 링크와 구분할 수 없어 다루지 않는다.
-  } else if (host && allQuery.get('fp')) {
+    if (segments.length < 2) return null;
+    fromCode = unknownHost ? segments : segments.slice(1);
+  } else {
     // 서버가 만든 커스텀 스킴 URL 에는 항상 fp 가 붙는다. fp 가 없으면 앱 자체 딥링크
     // (예: myapp://profile/123)로 보고 가로채지 않는다.
-    if (count === 1) candidates = [candidate(segments[0]!)];
-    else if (count === 2) candidates = [candidate(segments[0]!, segments[1])];
+    if (!host || !allQuery.get('fp')) return null;
+    fromCode = segments;
   }
-  if (candidates.length === 0) return null;
+  // 값이 두 칸을 넘는 링크는 서버도 404 로 답한다.
+  if (fromCode.length === 0 || fromCode.length > 1 + MAX_DYNAMIC_SEGMENTS) return null;
 
   const query: Record<string, string> = {};
   allQuery.forEach((value, name) => {
     if (!SYSTEM_QUERY_KEYS.has(name)) query[name] = value;
   });
-  return { candidates, query, unknownHost };
+  return {
+    shortCode: fromCode[0]!,
+    dynamicValues: limitDynamicValues(fromCode.slice(1)),
+    query,
+    unknownHost,
+  };
 }
 
-/// 값은 UTF-16 기준 200자로 자른다 (서버 `dynamicValue.slice(0, 200)` 과 동일). 비면 없는 것으로 본다.
-function candidate(shortCode: string, dynamicValue?: string): LinkCandidate {
-  const value = dynamicValue?.slice(0, MAX_DYNAMIC_LENGTH);
-  return value ? { shortCode, dynamicValue: value } : { shortCode };
+/// 경로 값을 합친 길이가 200자(UTF-16)를 넘으면 자른다 — 디퍼드 응답(서버 `slice(0, 200)`)과 같은 결과.
+function limitDynamicValues(values: string[]): string[] {
+  const joined = values.join('/');
+  if (joined.length <= MAX_DYNAMIC_LENGTH) return values;
+  return joined.slice(0, MAX_DYNAMIC_LENGTH).split('/').filter(Boolean);
+}
+
+/// 서버 응답의 `dynamic_values`. 값이 없으면 undefined
+function readDynamicValues(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const values = limitDynamicValues(raw.filter((v): v is string => typeof v === 'string' && v !== ''));
+  return values.length > 0 ? values : undefined;
 }
 
 /// 경로 구간의 퍼센트 인코딩을 한 번 해제한다. 해제할 수 없으면 원문 그대로 쓴다.
@@ -296,16 +299,17 @@ export class ViaLinkWebSDK {
       // 그 밖의 호스트는 고객 자체 사이트일 수 있고 경로의 의미가 고객 것이라 아래 기존 판정을 그대로 둔다.
       const link = parseLink(url, ViaLinkWebSDK.LINK_BASE_HOSTS);
       if (link && !link.unknownHost) {
-        const first = link.candidates[0]!;
+        const dynamicValues = link.dynamicValues.length > 0 ? link.dynamicValues : undefined;
         return {
           path: '/',
           // 평평한 쿼리 키(fp 등 포함)는 기존 사용처 때문에 지우지 않고 _dynamic / _query 만 더한다
           params: mergeSystemDynamicData(
             Object.fromEntries(params.entries()),
-            first.dynamicValue,
+            dynamicValues?.join('/'),
             link.query,
           ),
-          shortCode: first.shortCode,
+          shortCode: link.shortCode,
+          ...(dynamicValues && { dynamicValues }),
         };
       }
 
@@ -356,22 +360,17 @@ export class ViaLinkWebSDK {
   /// POST /v1/resolve — URL 또는 short code를 전달하면 딥링크 데이터 반환
   async resolveLink(urlOrCode: string): Promise<DeepLinkData | null> {
     try {
-      // 링크 URL 은 SDK 가 해석해서 short code 로 조회한다. url 로 보내면 서버가 마지막 구간을 code 로 써서
-      // 값이 붙은 링크를 찾지 못하고, 커스텀 스킴 URL 은 아예 읽지 못한다.
+      // 링크 URL 은 전체를 보내 서버가 short code 와 경로 값을 나누게 한다(커스텀 스킴 URL 포함).
       const link = parseLink(urlOrCode, ViaLinkWebSDK.LINK_BASE_HOSTS);
       if (link) {
-        // 서버가 "없음"으로 답한 후보만 다음으로 넘어간다. 요청이 실패하면 거기서 멈춘다(아래 catch).
-        for (const candidate of link.candidates) {
-          const data = await this.requestLinkData({ short_code: candidate.shortCode });
-          if (!data) continue;
-          return {
-            ...data,
-            shortCode: data.shortCode ?? candidate.shortCode,
-            // /v1/resolve 응답에는 값·쿼리가 없어서 URL 에서 읽은 것을 디퍼드 응답과 같은 키로 넣는다
-            params: mergeSystemDynamicData(data.params, candidate.dynamicValue, link.query),
-          };
-        }
-        return null;
+        const data = await this.requestLinkData({ url: urlOrCode });
+        if (!data) return null;
+        return {
+          ...data,
+          shortCode: data.shortCode ?? link.shortCode,
+          // 응답의 deeplink_data 에는 값·쿼리가 없어서 디퍼드 응답과 같은 키로 넣는다
+          params: mergeSystemDynamicData(data.params, data.dynamicValues?.join('/'), link.query),
+        };
       }
 
       const isUrl = urlOrCode.startsWith('http');
@@ -394,6 +393,7 @@ export class ViaLinkWebSDK {
       deeplink_data?: Record<string, string>;
       short_code?: string;
       link_id?: number | null;
+      dynamic_values?: string[] | null;
     };
 
     if (!json.matched) return null;
@@ -402,11 +402,13 @@ export class ViaLinkWebSDK {
     // 어트리뷰션용 link_id 저장 (다음 결제 시도에서 자동 첨부)
     if (linkId != null) this.saveAttributedLinkId(linkId);
 
+    const dynamicValues = readDynamicValues(json.dynamic_values);
     return {
       path: json.deeplink_path ?? '/',
       params: json.deeplink_data ?? {},
       shortCode: json.short_code,
       linkId,
+      ...(dynamicValues && { dynamicValues }),
     };
   }
 
@@ -575,12 +577,14 @@ export class ViaLinkWebSDK {
       // 어트리뷰션용 link_id 저장 (다음 결제 시도에서 자동 첨부)
       if (linkId != null) this.saveAttributedLinkId(linkId);
 
+      const dynamicValues = readDynamicValues(json.dynamic_values);
       return {
         data: {
           path: json.deeplink_path,
           params: json.deeplink_data ?? {},
           shortCode: json.link_click_id || undefined,
           linkId,
+          ...(dynamicValues && { dynamicValues }),
         },
         error: null,
       };

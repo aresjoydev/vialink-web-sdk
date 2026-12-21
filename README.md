@@ -72,7 +72,8 @@ if (link) {
 }
 ```
 
-- The value is a single path segment, up to 200 characters. The system keys `fp`, `chooser`, and `vl_ct`
+- The value can be up to two path segments, 200 characters in total. Two segments (`…/{code}/A/B`) arrive as
+  `'A/B'` in `_dynamic` and as `['A', 'B']` in `link.dynamicValues`. The system keys `fp`, `chooser`, and `vl_ct`
   are left out of `_query`.
 - Custom-scheme URLs generated for in-app browsers (`myapp://{slug}/{code}/USER_001?…&fp=…`) resolve the
   same way.
